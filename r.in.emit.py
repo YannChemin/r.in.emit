@@ -25,6 +25,17 @@
 # %end
 
 # %option
+# % key: assets
+# % type: string
+# % required: no
+# % multiple: yes
+# % options: rfl,mask,uncert
+# % answer: rfl
+# % description: Which files of each L2A granule to download (rfl = reflectance; mask = cloud, cirrus and water flags with AOD550 and water vapour; uncert = reflectance uncertainty)
+# % guisection: Config
+# %end
+
+# %option
 # % key: start
 # % type: string
 # % required: yes
@@ -433,24 +444,45 @@ def granule_datetime(entry) -> datetime:
     return datetime.fromisoformat(ts)
 
 
-def granule_rfl_url(entry) -> str | None:
-    """Return the direct-access HTTPS URL of the granule's reflectance (RFL)
-    NetCDF file, skipping the companion uncertainty (RFLUNCERT) and mask
-    (MASK) files that i.hyper.import's EMIT reader does not use."""
+#  The L2A granule ships three NetCDF files under one CMR entry. The marker
+#  in the file name is what distinguishes them; RFL is identified by NOT being
+#  one of the companions, because its own name carries no extra marker.
+L2A_ASSET_MARKERS = {"mask": "_MASK_", "uncert": "_RFLUNCERT_"}
+
+
+def granule_l2a_urls(entry, assets=("rfl",)) -> list[str]:
+    """Direct-access HTTPS URLs of the requested files of an L2A granule.
+
+    One CMR entry carries the reflectance (RFL), the cloud/cirrus/water mask
+    with its AOD550 and water-vapour layers (MASK), and the reflectance
+    uncertainty (RFLUNCERT). Only RFL is wanted for a spectral cube, and it is
+    the only one i.hyper.import reads, so it is the default.
+
+    The MASK is worth asking for on its own: at about 47 MB against the
+    reflectance's 1.7 GB it is the cheap way to screen an archive before
+    committing to the cubes, and it carries the only per-pixel aerosol and
+    water-vapour fields EMIT publishes.
+    """
+    wanted = tuple(assets) or ("rfl",)
+    urls = []
     for link in entry.get("links", []):
         href = link.get("href", "")
-        rel = link.get("rel", "")
-        if "data#" not in rel:
+        if "data#" not in link.get("rel", ""):
             continue
-        if LPDAAC_HOST not in href:
-            continue
-        if not href.endswith(".nc"):
+        if LPDAAC_HOST not in href or not href.endswith(".nc"):
             continue
         fname = href.split("/")[-1]
-        if "_RFLUNCERT_" in fname or "_MASK_" in fname:
-            continue
-        return href
-    return None
+        kind = next((k for k, mark in L2A_ASSET_MARKERS.items()
+                     if mark in fname), "rfl")
+        if kind in wanted:
+            urls.append(href)
+    return urls
+
+
+def granule_rfl_url(entry) -> str | None:
+    """The granule's reflectance URL, or None. Kept for callers wanting one."""
+    urls = granule_l2a_urls(entry, ("rfl",))
+    return urls[0] if urls else None
 
 
 def granule_gas_urls(entry) -> list[str]:
@@ -1024,6 +1056,8 @@ def main():
     end = options["end"]
     clouds_raw = options["clouds"]
     clouds = int(clouds_raw) if clouds_raw else None
+    #  The parser hands a multiple option back as a comma-separated string.
+    assets = tuple(a for a in (options.get("assets") or "rfl").split(",") if a)
     output_prefix = options["output"]
     output_dir_opt = options.get("output_dir")
     token_opt = options.get("token")
@@ -1093,19 +1127,29 @@ def main():
     if not granules:
         return 0
 
-    targets = []  # (map_name, url, acq_time)
+    #  One entry per FILE, not per granule: assets= may ask for several files
+    #  of the same acquisition. Only the reflectance is importable, so the
+    #  companions are carried with import=False and skipped at the import step
+    #  rather than being silently handed to i.hyper.import.
+    targets = []  # (map_name, url, acq_time, granule, importable)
     for g in granules:
-        url = granule_rfl_url(g)
-        if not url:
-            gs.verbose(f"  Skipping {g.get('title', '?')}: no RFL .nc data link found.")
+        urls = granule_l2a_urls(g, assets)
+        if not urls:
+            gs.verbose(
+                f"  Skipping {g.get('title', '?')}: no {'/'.join(assets)}"
+                " .nc data link found."
+            )
             continue
         acq_time = granule_datetime(g)
         map_name = f"{output_prefix}_{acq_time.strftime('%Y%m%dT%H%M%S')}"
-        targets.append((map_name, url, acq_time, g))
+        for url in urls:
+            fname = url.split("/")[-1]
+            importable = not any(m in fname for m in L2A_ASSET_MARKERS.values())
+            targets.append((map_name, url, acq_time, g, importable))
 
     if list_only:
         gs.message("Available granules:")
-        for map_name, url, acq_time, g in targets:
+        for map_name, url, acq_time, g, _imp in targets:
             cc = g.get("cloud_cover", "n/a")
             print(f"{acq_time.isoformat()}  cloud_cover={cc}%  {url.split('/')[-1]}")
         return 0
@@ -1117,17 +1161,43 @@ def main():
 
     gs.message(f"Downloading to {output_dir} …")
     downloaded = []  # (map_name, nc_path, acq_time)
-    for map_name, url, acq_time, g in targets:
+    companions = 0
+    for index, (map_name, url, acq_time, g, importable) in enumerate(targets, 1):
         year_dir = output_dir / str(acq_time.year)
         year_dir.mkdir(exist_ok=True)
         dest = year_dir / url.split("/")[-1]
+        #  Long archive runs need a real percentage, not elapsed time:
+        #      https://github.com/YannChemin/MetaMonitor
+        gs.percent(index - 1, len(targets), 1)
         if download_file(url, dest):
-            downloaded.append((map_name, dest, acq_time))
+            if importable:
+                downloaded.append((map_name, dest, acq_time))
+            else:
+                companions += 1
+    gs.percent(1, 1, 1)
 
-    gs.message(f"Downloaded/available: {len(downloaded)} of {len(targets)} granule(s).")
+    gs.message(
+        f"Downloaded/available: {len(downloaded) + companions} of"
+        f" {len(targets)} file(s)."
+    )
+    if companions:
+        gs.message(
+            f"{companions} companion file(s) downloaded and not imported:"
+            " they carry no spectral cube."
+        )
 
     if not do_import:
         gs.message("Done (download only). Use -i to also import via i.hyper.import.")
+        return 0
+
+    if not downloaded:
+        #  Say so rather than resolving a project and importing nothing: with
+        #  assets=mask alone there is no spectral cube to import, and silently
+        #  creating an empty project would look like a failed import.
+        gs.warning(
+            "Nothing to import: assets={} selected no reflectance file."
+            " The companions carry no spectral cube.".format(",".join(assets))
+        )
         return 0
 
     # --- Target project/mapset for import -----------------------------
