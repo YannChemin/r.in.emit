@@ -130,17 +130,45 @@ starts.
 
 ## NOTES
 
+### Which files of a granule are downloaded: **assets=**
+
+An EMIT L2A granule is one catalogue entry carrying three NetCDF files: the
+reflectance, the reflectance uncertainty (`_RFLUNCERT_`) and the quality mask
+(`_MASK_`). **assets=** selects which of them to download, as a
+comma-separated list of `rfl`, `mask` and `uncert`. The default is `rfl`
+alone, which is what an import needs.
+
+**assets=mask** is the useful non-default case. The mask is about 47 MB
+against the reflectance's 1.7 GB, so screening a whole archive for a condition
+costs a fortieth of downloading it. It carries eight layers: the cloud, cirrus,
+water, spacecraft, dilated-cloud and aggregate flags, plus the only per-pixel
+`AOD550` and `H2O (g cm-2)` fields EMIT publishes --- neither of which is in
+the reflectance cube.
+
+Only the reflectance can be imported. Companions are downloaded and never
+passed to *i.hyper.import*, and the run reports how many were fetched without
+being imported. **-i** together with an **assets=** that selects no
+reflectance file warns and stops rather than creating a project and importing
+nothing.
+
+Example --- screen four years for cirrus without fetching a single cube:
+
+```sh
+r.in.emit assets=mask clouds=60 start=2022-08-01 end=2026-10-31 output=emit
+```
+
 ### Full-granule downloads, not cropped cubes
 
 Unlike *r.in.sentinel* (which requests an exact bounding-box cube via
 `cubo`), EMIT has no equivalent per-request cropping service at LP DAAC
 — each matching granule's full reflectance NetCDF file (its actual
 flight-line swath extent, several hundred MB to a few GB) is downloaded
-as-is. Only the reflectance (`_RFL_`) file is fetched; the companion
-uncertainty (`_RFLUNCERT_`) and quality-mask (`_MASK_`) files are skipped
-automatically, since *i.hyper.import*'s EMIT reader only needs the
-reflectance NetCDF (it carries its own GLT for georeferencing, and its
-own per-band `good_wavelengths` validity flags).
+as-is. By default only the reflectance (`_RFL_`) file is fetched, since
+*i.hyper.import*'s EMIT reader only needs the reflectance NetCDF (it
+carries its own GLT for georeferencing, and its own per-band
+`good_wavelengths` validity flags); the companion uncertainty
+(`_RFLUNCERT_`) and quality-mask (`_MASK_`) files are selected with
+**assets=**, described above.
 
 Downloaded files are kept in **output_dir** (default
 `$HOME/RSDATA/EMIT_<output>`, one subdirectory per acquisition year) and
