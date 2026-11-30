@@ -36,6 +36,15 @@
 # %end
 
 # %option
+# % key: granules
+# % type: string
+# % required: no
+# % multiple: yes
+# % description: Download only granules whose name contains one of these strings (e.g. an acquisition timestamp 20231018T101620); default: every granule matching the region and dates
+# % guisection: Filter
+# %end
+
+# %option
 # % key: start
 # % type: string
 # % required: yes
@@ -293,8 +302,25 @@ def ring_x(lons, ref):
 # ---------------------------------------------------------------------------
 
 
+def granule_names(options) -> tuple:
+    """Return the granules= option as a tuple of substrings, empty if unset.
+
+    The parser hands a multiple option back as a comma-separated string.
+    """
+    return tuple(
+        n.strip() for n in (options.get("granules") or "").split(",") if n.strip()
+    )
+
+
 def fetch_granules(
-    short_name, bbox, start, end, clouds=None, page_size=100, newest_only=True
+    short_name,
+    bbox,
+    start,
+    end,
+    clouds=None,
+    page_size=100,
+    newest_only=True,
+    names=None,
 ):
     """Query NASA CMR for granules of short_name intersecting bbox/date range.
 
@@ -367,6 +393,28 @@ def fetch_granules(
         gs.verbose(
             f"Cloud filter (<= {clouds}%): {before} -> {len(granules)} granule(s)"
         )
+
+    #  A named-granule filter, applied after the version and cloud filters so
+    #  that it selects from what those left. It is a substring test, because an
+    #  acquisition timestamp identifies a scene across collection versions
+    #  while the full granule title does not: V001 titles carry _<orbit>_<scene>
+    #  suffixes and V002 titles do not.
+    if names:
+        before = len(granules)
+        granules = [g for g in granules if any(n in g.get("title", "") for n in names)]
+        gs.verbose(
+            "Name filter (%s): %d -> %d granule(s)"
+            % (",".join(names), before, len(granules))
+        )
+        unmatched = [
+            n for n in names if not any(n in g.get("title", "") for g in granules)
+        ]
+        if unmatched:
+            gs.warning(
+                "No %s granule matches: %s. Nothing will be downloaded for"
+                " those names. Check them against a -l listing."
+                % (short_name, ", ".join(unmatched))
+            )
 
     granules = _filter_by_true_footprint(granules, bbox)
 
@@ -472,8 +520,9 @@ def granule_l2a_urls(entry, assets=("rfl",)) -> list[str]:
         if LPDAAC_HOST not in href or not href.endswith(".nc"):
             continue
         fname = href.split("/")[-1]
-        kind = next((k for k, mark in L2A_ASSET_MARKERS.items()
-                     if mark in fname), "rfl")
+        kind = next(
+            (k for k, mark in L2A_ASSET_MARKERS.items() if mark in fname), "rfl"
+        )
         if kind in wanted:
             urls.append(href)
     return urls
@@ -858,9 +907,7 @@ def narrow_new_project_region(env, bbox):
         lon = west + (east - west) * i / steps
         lat = south + (north - south) * i / steps
         edge += [(lon, south), (lon, north), (west, lat), (east, lat)]
-    points = "".join(
-        f"{(lon + 180.0) % 360.0 - 180.0} {lat}\n" for lon, lat in edge
-    )
+    points = "".join(f"{(lon + 180.0) % 360.0 - 180.0} {lat}\n" for lon, lat in edge)
     proc = gs.start_command(
         "m.proj",
         flags="id",
@@ -911,6 +958,7 @@ def run_products(searches, bbox, output_dir, options, flags):
     """
     start, end = options["start"], options["end"]
     clouds = int(options["clouds"]) if options["clouds"] else None
+    names = granule_names(options)
     prefix = options["output"]
     strds_name = options.get("strds") or None
 
@@ -929,6 +977,7 @@ def run_products(searches, bbox, output_dir, options, flags):
             end,
             None if plumes else clouds,
             newest_only=not plumes,
+            names=names,
         )
         gs.message("Found {} {} granule(s).".format(len(granules), short_name))
         for g in granules:
@@ -1122,7 +1171,9 @@ def main():
 
     # --- Search CMR --------------------------------------------------------
     gs.message(f"Querying NASA CMR for {short_name} granules ({start} to {end})…")
-    granules = fetch_granules(short_name, bbox, start, end, clouds)
+    granules = fetch_granules(
+        short_name, bbox, start, end, clouds, names=granule_names(options)
+    )
     gs.message(f"Found {len(granules)} granule(s).")
     if not granules:
         return 0
