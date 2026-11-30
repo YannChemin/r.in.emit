@@ -1132,9 +1132,11 @@ def main():
     #  companions are carried with import=False and skipped at the import step
     #  rather than being silently handed to i.hyper.import.
     targets = []  # (map_name, url, acq_time, granule, importable)
+    no_asset = 0
     for g in granules:
         urls = granule_l2a_urls(g, assets)
         if not urls:
+            no_asset += 1
             gs.verbose(
                 f"  Skipping {g.get('title', '?')}: no {'/'.join(assets)}"
                 " .nc data link found."
@@ -1146,6 +1148,25 @@ def main():
             fname = url.split("/")[-1]
             importable = not any(m in fname for m in L2A_ASSET_MARKERS.values())
             targets.append((map_name, url, acq_time, g, importable))
+
+    #  A granule that publishes none of the requested files used to be skipped
+    #  silently, so a run could report "38 of 38" after finding 138 granules and
+    #  look like a success. Say it plainly instead, and name the cause that
+    #  actually produces it: EMIT bundled the mask with the reflectance in V001
+    #  only, and moved it to its own EMITL2AMASK collection from V002 on.
+    if no_asset:
+        detail = [
+            "%d of %d granule(s) publish no '%s' file and were skipped."
+            % (no_asset, len(granules), ",".join(assets)),
+            "Only %d file(s) will be fetched." % len(targets),
+        ]
+        if "mask" in assets and short_name.upper().startswith("EMITL2ARFL"):
+            detail.append(
+                "EMIT bundles the mask with the reflectance in V001 only."
+                " From V002 the masks are a separate collection: query them"
+                " with short_name=EMITL2AMASK assets=mask."
+            )
+        gs.warning("\n".join(detail))
 
     if list_only:
         gs.message("Available granules:")
