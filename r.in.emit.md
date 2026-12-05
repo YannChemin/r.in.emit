@@ -176,6 +176,19 @@ are *not* re-downloaded on a later run unless `--overwrite` is given —
 EMIT granules are large enough that a persistent, skip-if-present local
 cache matters far more here than for Sentinel-2 tiles.
 
+A transient download failure is retried with exponential backoff, up to
+five attempts per file, with the wait jittered so that one server outage
+does not make every affected granule retry in the same instant; a
+`Retry-After` header, when the server sends one, overrides that wait. The
+retried conditions are HTTP 408, 425, 429 and the 5xx family, a dropped or
+reset connection, and a response that stops short of its declared
+`Content-Length`. A permanent condition is reported at once and not
+retried: HTTP 401, 403 and 404 are answered the same way however often
+they are asked, and a full disk is not cured by waiting. A file that still
+fails after the last attempt is reported as `[fail]` and the run continues
+to the next granule, so a later run with the same arguments picks up only
+what is missing.
+
 ### Collection versions
 
 EMIT L1B radiance and L2A reflectance are being reprocessed from

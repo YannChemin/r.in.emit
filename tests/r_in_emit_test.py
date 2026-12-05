@@ -6,9 +6,13 @@ needed. Run inside a GRASS session (gs.verbose needs one), e.g.:
     grass --tmp-project XY --exec python3 -m pytest tests
 """
 
+import email.utils
+import errno
 import importlib.util
 import io
 import json
+import urllib.error
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -131,7 +135,10 @@ WEST = footprint(
 
 def test_lon_boxes_split_across_antimeridian(emit):
     assert emit.lon_boxes((4.0, 50.8, 4.1, 50.9)) == [(4.0, 50.8, 4.1, 50.9)]
-    assert emit.lon_boxes(FIJI) == [(179.8, -17.2, 180.0, -16.7), (-180.0, -17.2, -178.3, -16.7)]
+    assert emit.lon_boxes(FIJI) == [
+        (179.8, -17.2, 180.0, -16.7),
+        (-180.0, -17.2, -178.3, -16.7),
+    ]
 
 
 def test_footprint_across_antimeridian(emit):
@@ -194,3 +201,164 @@ def test_new_projected_project_region(emit, tmp_path):
     assert 410000 < float(reg["w"]) < float(reg["e"]) < 470000
     assert 8630000 < float(reg["s"]) < float(reg["n"]) < 8680000
     assert float(reg["nsres"]) == 60.0
+
+
+# ---------------------------------------------------------------------------
+# Retry with backoff in the download path
+# ---------------------------------------------------------------------------
+
+
+class FakeResponse:
+    """Minimal stand-in for the object urlopen returns."""
+
+    def __init__(self, body: bytes, declared=None):
+        self._body = body
+        self._pos = 0
+        length = len(body) if declared is None else declared
+        self.headers = {"Content-Length": str(length)}
+
+    def read(self, n):
+        chunk = self._body[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def fake_urlopen(outcomes):
+    """Returns a urlopen replacement that walks through outcomes.
+
+    Each outcome is either an exception to raise or a FakeResponse to
+    return, so a test can describe "fail twice, then succeed".
+    """
+    calls = []
+
+    def opener(url, timeout=None):
+        calls.append(url)
+        outcome = outcomes[len(calls) - 1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    opener.calls = calls
+    return opener
+
+
+def http_error(code):
+    return urllib.error.HTTPError("http://x/g.nc", code, "boom", {}, None)
+
+
+@pytest.fixture
+def no_sleep(monkeypatch, emit):
+    """Removes the real waiting, and records what was asked for."""
+    waits = []
+    monkeypatch.setattr(emit.time, "sleep", waits.append)
+    return waits
+
+
+def test_backoff_grows_and_stays_under_the_cap(emit):
+    for attempt in range(1, 12):
+        delay = emit.backoff_delay(attempt)
+        assert 0 < delay <= emit.RETRY_CAP_S
+    # Jitter is +-50%, so compare the ranges rather than single draws.
+    early = [emit.backoff_delay(1) for _ in range(50)]
+    later = [emit.backoff_delay(4) for _ in range(50)]
+    assert max(early) < min(later)
+
+
+def test_retry_after_in_seconds_overrides_the_backoff(emit):
+    err = http_error(503)
+    err.headers = {"Retry-After": "42"}
+    assert emit.retry_after_seconds(err) == 42.0
+    assert emit.backoff_delay(1, 42.0) == 42.0
+
+
+def test_retry_after_as_http_date_is_understood(emit):
+    err = http_error(503)
+    later = emit.datetime.now(emit.timezone.utc) + timedelta(seconds=30)
+    err.headers = {"Retry-After": email.utils.format_datetime(later)}
+    seconds = emit.retry_after_seconds(err)
+    assert 20 <= seconds <= 31
+
+
+def test_retry_after_absent_or_unparsable_gives_none(emit):
+    err = http_error(503)
+    err.headers = {}
+    assert emit.retry_after_seconds(err) is None
+    err.headers = {"Retry-After": "not a date"}
+    assert emit.retry_after_seconds(err) is None
+
+
+def test_transient_http_is_retried_until_it_succeeds(
+    emit, tmp_path, no_sleep, monkeypatch
+):
+    opener = fake_urlopen([http_error(502), http_error(503), FakeResponse(b"payload")])
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert dest.read_bytes() == b"payload"
+    assert len(opener.calls) == 3
+    assert len(no_sleep) == 2
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_connection_reset_is_retried(emit, tmp_path, no_sleep, monkeypatch):
+    opener = fake_urlopen(
+        [ConnectionResetError(104, "Connection reset by peer"), FakeResponse(b"ok")]
+    )
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert len(opener.calls) == 2
+
+
+def test_permanent_http_is_not_retried(emit, tmp_path, no_sleep, monkeypatch):
+    opener = fake_urlopen([http_error(404)])
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    assert emit.download_file("http://x/g.nc", tmp_path / "g.nc") is False
+    assert len(opener.calls) == 1
+    assert no_sleep == []
+
+
+def test_full_disk_is_not_retried(emit, tmp_path, no_sleep, monkeypatch):
+    opener = fake_urlopen([OSError(errno.ENOSPC, "No space left on device")])
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    assert emit.download_file("http://x/g.nc", tmp_path / "g.nc") is False
+    assert len(opener.calls) == 1
+
+
+def test_short_read_is_treated_as_a_failure(emit, tmp_path, no_sleep, monkeypatch):
+    # Declares 100 bytes and delivers 7: the old code renamed that into
+    # place as a valid granule.
+    opener = fake_urlopen(
+        [FakeResponse(b"partial", declared=100), FakeResponse(b"complete")]
+    )
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert dest.read_bytes() == b"complete"
+    assert len(opener.calls) == 2
+
+
+def test_gives_up_after_the_attempt_limit(emit, tmp_path, no_sleep, monkeypatch):
+    opener = fake_urlopen([http_error(502)] * emit.RETRY_ATTEMPTS)
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is False
+    assert len(opener.calls) == emit.RETRY_ATTEMPTS
+    assert len(no_sleep) == emit.RETRY_ATTEMPTS - 1
+    assert not dest.exists()
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_an_existing_file_is_never_fetched(emit, tmp_path, monkeypatch):
+    opener = fake_urlopen([http_error(500)])
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    dest.write_bytes(b"already here")
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert opener.calls == []

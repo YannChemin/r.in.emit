@@ -215,8 +215,12 @@
 
 from __future__ import annotations
 
+import email.utils
+import errno
+import http.client
 import json
 import os
+import random
 import subprocess
 import sys
 import time
@@ -638,34 +642,165 @@ def setup_auth(token):
     urllib.request.install_opener(opener)
 
 
+# Transient failures worth another attempt: 408 request timeout, 425 too
+# early, 429 too many requests, and the 5xx family, which are the server or
+# the path to it failing rather than the request being wrong. A 401, 403 or
+# 404 is answered the same way however often it is asked, so retrying one
+# would only delay the report that the token is wrong or the granule is gone.
+RETRY_HTTP = frozenset((408, 425, 429, 500, 502, 503, 504, 509))
+RETRY_ATTEMPTS = 5
+RETRY_BASE_S = 5.0
+RETRY_CAP_S = 300.0
+
+
+def retry_after_seconds(exc) -> float | None:
+    """Reads the Retry-After header of a failed response.
+
+    Both forms the header may legally take are accepted, a number of
+    seconds and an HTTP date, because servers use both.
+
+    :param exc: the urllib HTTPError whose headers are read
+    :return: the delay the server asked for in seconds, or None if it asked
+        for none or the header could not be parsed
+    """
+    headers = getattr(exc, "headers", None)
+    raw = (headers.get("Retry-After") or "").strip() if headers else ""
+    if not raw:
+        return None
+    if raw.isdigit():
+        return float(raw)
+    try:
+        when = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max((when - datetime.now(timezone.utc)).total_seconds(), 0.0)
+
+
+def backoff_delay(attempt: int, retry_after: float | None = None) -> float:
+    """Computes how long to wait before the next download attempt.
+
+    The delay grows exponentially, to spread the retries over the minutes a
+    transient server fault usually lasts. It is jittered because one outage
+    fails several granules at once: without jitter every retry of that
+    outage would land on the server in the same instant. A Retry-After
+    header overrides the computed value, since the server knows better than
+    this function when it will be ready.
+
+    :param attempt: number of the attempt that just failed, counting from 1
+    :param retry_after: delay the server requested, if it requested one
+    :return: delay in seconds, never longer than RETRY_CAP_S
+    """
+    if retry_after is not None:
+        return min(max(retry_after, 1.0), RETRY_CAP_S)
+    nominal = min(RETRY_BASE_S * 2 ** (attempt - 1), RETRY_CAP_S)
+    return min(nominal * (0.5 + random.random()), RETRY_CAP_S)
+
+
+def fetch_once(url, tmp: Path) -> None:
+    """Makes one download attempt, writing to a partial file.
+
+    Any failure is raised rather than reported, so that the caller decides
+    whether it is worth another attempt. A response that stops short of its
+    declared Content-Length raises too: a short read that went unnoticed
+    would be renamed into place and read later as a valid but incomplete
+    granule. Progress is reported through gs.percent(), which the
+    MetaMonitor GRASS shim forwards to the user's progress monitor
+    (https://github.com/YannChemin/MetaMonitor).
+
+    :param url: granule URL to read
+    :param tmp: partial file to write the bytes to
+    """
+    with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as out:
+        declared = r.headers.get("Content-Length") or ""
+        total = int(declared) if declared.strip().isdigit() else 0
+        got = 0
+        while True:
+            chunk = r.read(1024 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            got += len(chunk)
+            if total:
+                gs.percent(got, total, 2)
+        if total and got != total:
+            raise OSError(f"truncated: {got} of {total} bytes received")
+    if total:
+        gs.percent(1, 1, 1)
+
+
 def download_file(url, dest: Path) -> bool:
     """Download url to dest unless dest already exists and is non-empty
     (skip, not re-download) -- EMIT granules are large (hundreds of MB to a
     few GB), so a persistent, resumable-by-skip local cache is the sane
-    default; use --overwrite to force a re-download."""
+    default; use --overwrite to force a re-download.
+
+    A transient failure is retried with exponential backoff. Over a run of
+    a hundred granules on a slow line, one HTTP 502 or reset connection
+    would otherwise leave a permanent hole in the archive, and the module
+    would move on to the next granule without the operator noticing until
+    the counts were compared. A permanent failure is still reported at
+    once, because no number of attempts will change the answer.
+
+    Each attempt starts the granule again from the first byte, so the
+    partial file is discarded between attempts.
+
+    :param url: granule URL to read
+    :param dest: final path to rename the completed download to
+    :return: True if dest now holds the granule, False if it does not
+    """
     if dest.exists() and dest.stat().st_size > 0 and not gs.overwrite():
         gs.verbose(f"  [skip] {dest.name} (already downloaded)")
         return True
 
     tmp = dest.with_suffix(dest.suffix + ".part")
-    try:
-        gs.message(f"  [fetch] {dest.name} …")
-        with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as out:
-            while True:
-                chunk = r.read(1024 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-        tmp.rename(dest)
-        size_mb = dest.stat().st_size / 1e6
-        gs.verbose(f"  [fetch] {dest.name}: {size_mb:.1f} MB")
-        return True
-    except urllib.error.HTTPError as e:
-        gs.warning(f"  [fail] {dest.name}: HTTP {e.code}")
-    except Exception as e:
-        gs.warning(f"  [fail] {dest.name}: {e}")
-    if tmp.exists():
-        tmp.unlink()
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        if attempt == 1:
+            gs.message(f"  [fetch] {dest.name} ...")
+        else:
+            gs.message(
+                f"  [fetch] {dest.name} (attempt {attempt}/{RETRY_ATTEMPTS}) ..."
+            )
+        wait = 0.0
+        try:
+            fetch_once(url, tmp)
+        except urllib.error.HTTPError as e:
+            reason = f"HTTP {e.code}"
+            transient = e.code in RETRY_HTTP
+            if transient:
+                wait = backoff_delay(attempt, retry_after_seconds(e))
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            reason = str(e) or type(e).__name__
+            # A full disk is an OSError like any other here, but no amount
+            # of waiting frees space, so it is reported straight away.
+            transient = not (isinstance(e, OSError) and e.errno == errno.ENOSPC)
+            if transient:
+                wait = backoff_delay(attempt)
+        except Exception as e:  # noqa: BLE001
+            # Anything unforeseen is reported, not retried, and does not
+            # abort the whole run: one unreadable granule out of a hundred
+            # should not lose the other ninety-nine.
+            reason = f"{type(e).__name__}: {e}"
+            transient = False
+        else:
+            tmp.rename(dest)
+            gs.verbose(f"  [fetch] {dest.name}: {dest.stat().st_size / 1e6:.1f} MB")
+            return True
+
+        if tmp.exists():
+            tmp.unlink()
+        if not transient:
+            gs.warning(f"  [fail] {dest.name}: {reason} (not retried)")
+            return False
+        if attempt == RETRY_ATTEMPTS:
+            gs.warning(
+                f"  [fail] {dest.name}: {reason}; gave up after "
+                f"{RETRY_ATTEMPTS} attempts"
+            )
+            return False
+        gs.warning(f"  [retry] {dest.name}: {reason}; next attempt in {wait:.0f} s")
+        time.sleep(wait)
     return False
 
 

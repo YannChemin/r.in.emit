@@ -39,6 +39,19 @@
 <h3 id="full-granule-downloads-not-cropped-cubes">Full-granule downloads, not cropped cubes</h3>
 <p>Unlike <em>r.in.sentinel</em> (which requests an exact bounding-box cube via <code>cubo</code>), EMIT has no equivalent per-request cropping service at LP DAAC — each matching granule’s full reflectance NetCDF file (its actual flight-line swath extent, several hundred MB to a few GB) is downloaded as-is. By default only the reflectance (<code>_RFL_</code>) file is fetched, since <em>i.hyper.import</em>’s EMIT reader only needs the reflectance NetCDF (it carries its own GLT for georeferencing, and its own per-band <code>good_wavelengths</code> validity flags); the companion uncertainty (<code>_RFLUNCERT_</code>) and quality-mask (<code>_MASK_</code>) files are selected with <strong>assets=</strong>, described above.</p>
 <p>Downloaded files are kept in <strong>output_dir</strong> (default <code>$HOME/RSDATA/EMIT_&lt;output&gt;</code>, one subdirectory per acquisition year) and are <em>not</em> re-downloaded on a later run unless <code>--overwrite</code> is given — EMIT granules are large enough that a persistent, skip-if-present local cache matters far more here than for Sentinel-2 tiles.</p>
+<p>A transient download failure is retried with exponential backoff, up to
+five attempts per file, with the wait jittered so that one server outage
+does not make every affected granule retry in the same instant; a
+<code>Retry-After</code> header, when the server sends one, overrides that
+wait. The retried conditions are HTTP 408, 425, 429 and the 5xx family, a
+dropped or reset connection, and a response that stops short of its
+declared <code>Content-Length</code>. A permanent condition is reported at
+once and not retried: HTTP 401, 403 and 404 are answered the same way
+however often they are asked, and a full disk is not cured by waiting. A
+file that still fails after the last attempt is reported as
+<code>[fail]</code> and the run continues to the next granule, so a later
+run with the same arguments picks up only what is missing.</p>
+
 <h3 id="collection-versions">Collection versions</h3>
 <p>EMIT L1B radiance and L2A reflectance are being reprocessed from collection version V001 to V002, and CMR returns both versions of an acquisition when both exist (V002 granule names also drop the orbit and scene suffix, e.g. <code>EMIT_L2A_RFL_002_20230403T143443</code> next to <code>EMIT_L2A_RFL_001_20230403T143443_2309310_003</code>). Only the newest version of each acquisition is listed and downloaded, for reflectance, radiance and gas enhancement scenes alike. Without this, the same multi-GB scene was downloaded twice and both copies got the same map name, so only one of them was imported. Plume complexes are not filtered by version, since several plumes share one acquisition time.</p>
 <p>The version filter runs before <strong>clouds=</strong>: the versions of one acquisition report different cloud cover (0 % for V002 and 15 % for V001 on 2023-04-03 over Ninove, Belgium), and the newest is the reference.</p>
