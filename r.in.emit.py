@@ -72,6 +72,17 @@
 # %end
 
 # %option
+# % key: version
+# % type: string
+# % required: no
+# % multiple: no
+# % answer: latest
+# % options: latest,all,001,002
+# % description: Collection version of each acquisition to fetch: latest (the newest version CMR offers, default), all (every version), or an explicit version number
+# % guisection: Filter
+# %end
+
+# %option
 # % key: output
 # % type: string
 # % required: no
@@ -221,6 +232,7 @@ import http.client
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -237,6 +249,16 @@ LPDAAC_HOST = "lpdaac.earthdatacloud.nasa.gov"
 # EMIT L1B at-sensor radiance collection: each granule is one scene holding a
 # radiance NetCDF (RAD) and an observation geometry NetCDF (OBS).
 L1B_RADIANCE = "EMITL1BRAD"
+
+# EMIT granule file names, in both shapes the archive mixes: V002 omits the
+# orbit and scene suffix that V001 carries, so the acquisition timestamp is
+# the only field that identifies a scene across versions.
+#   EMIT_L1B_RAD_002_20250601T064340.nc
+#   EMIT_L1B_RAD_001_20250601T064340_2515205_009.nc
+EMIT_NAME_RE = re.compile(
+    r"^EMIT_(?P<level>L\d[A-Z])_(?P<product>[A-Z0-9]+)_(?P<version>\d{3})_"
+    r"(?P<acq>\d{8}T\d{6})(?:_\d+_\d+)?(?P<ext>\.[A-Za-z0-9.]+)$"
+)
 
 # EMIT L2B greenhouse gas collections, per gas and per product. Each
 # enhancement (ENH) granule is one scene holding single-band GeoTIFFs for the
@@ -325,6 +347,7 @@ def fetch_granules(
     page_size=100,
     newest_only=True,
     names=None,
+    version="latest",
 ):
     """Query NASA CMR for granules of short_name intersecting bbox/date range.
 
@@ -339,11 +362,14 @@ def fetch_granules(
         the search API itself has no cloud-cover query parameter for this
         collection).
     newest_only : bool
-        Keep only the newest collection version of each acquisition (see
-        latest_versions). Applied before the cloud filter, since versions of
-        one acquisition report different cloud cover and the newest is the
-        reference. Must be False for plume complexes, several of which share
-        one acquisition time.
+        Whether the version filter applies at all. Must be False for plume
+        complexes, several of which share one acquisition time, so that
+        keeping one granule per acquisition would discard real plumes.
+    version : str
+        Which collection version of each acquisition to keep: "latest" (the
+        default), "all", or an explicit token such as "002". Applied before
+        the cloud filter, since versions of one acquisition report different
+        cloud cover and the newest is the reference.
 
     Returns
     -------
@@ -382,13 +408,25 @@ def fetch_granules(
             time.sleep(0.2)
     granules.sort(key=lambda g: g.get("time_start", ""))
 
-    if newest_only:
-        before = len(granules)
-        granules = latest_versions(granules)
-        if len(granules) < before:
+    if granules:
+        gs.message(f"  CMR offers: {describe_versions(granules)}")
+
+    want = version if newest_only else "all"
+    if granules:
+        before, offered = len(granules), version_counts(granules)
+        granules = select_versions(granules, want)
+        if want not in ("latest", "all") and not granules:
+            # An explicit version that matched nothing is a mistake worth
+            # reporting with the versions that do exist, rather than an empty
+            # result the operator has to diagnose.
+            gs.warning(
+                "No %s granule carries collection version <%s>. CMR offers: %s."
+                % (short_name, want, ", ".join(f"V{v}" for v in sorted(offered)))
+            )
+        elif len(granules) < before:
             gs.verbose(
-                f"Version filter: {before} -> {len(granules)} granule(s) "
-                f"(older collection versions of the same acquisitions dropped)"
+                f"Version filter ({want}): {before} -> {len(granules)} "
+                f"granule(s); keeping {describe_versions(granules)}"
             )
 
     if clouds is not None:
@@ -566,6 +604,100 @@ def granule_radiance_urls(entry) -> list[str]:
         and LPDAAC_HOST in link.get("href", "")
         and link["href"].endswith(".nc")
     ]
+
+
+def granule_version(entry) -> str:
+    """Return the collection version token of a CMR granule entry, e.g. "002".
+
+    :param entry: raw CMR granule entry
+    :return: the three-digit version field of the granule title
+    """
+    return entry["title"].split("_")[3]
+
+
+def version_counts(granules) -> dict:
+    """Return how many of the granules carry each collection version.
+
+    :param granules: CMR granule entries
+    :return: dict mapping version token to granule count
+    """
+    counts = {}
+    for g in granules:
+        token = granule_version(g)
+        counts[token] = counts.get(token, 0) + 1
+    return counts
+
+
+def describe_versions(granules) -> str:
+    """Return a human-readable summary of the collection versions present,
+    e.g. "V001 x 63, V002 x 90"."""
+    return ", ".join(f"V{v} x {n}" for v, n in sorted(version_counts(granules).items()))
+
+
+def select_versions(granules, version):
+    """Keep the granules matching the requested collection version.
+
+    :param granules: CMR granule entries
+    :param version: "latest" for the newest version of each acquisition,
+        "all" for every version, or an explicit token such as "002"
+    :return: the granules kept, sorted by acquisition time
+    """
+    if version == "all":
+        return granules
+    if version == "latest":
+        return latest_versions(granules)
+    kept = [g for g in granules if granule_version(g) == version]
+    return sorted(kept, key=lambda g: g["time_start"])
+
+
+def granule_identity(name):
+    """Return (product, version, acquisition) of an EMIT granule file name.
+
+    The product combines the processing level and the product token, so that
+    a RAD file is never confused with the OBS file of the same overpass.
+
+    :param name: granule file name, in either the V001 or the V002 shape
+    :return: tuple of (product, version, acquisition timestamp), or None if
+        the name is not an EMIT granule name
+    """
+    m = EMIT_NAME_RE.match(name)
+    if m is None:
+        return None
+    return (f"{m['level']}_{m['product']}", m["version"], m["acq"])
+
+
+def existing_other_version(dest: Path):
+    """Return a granule already on disk holding the same product and
+    acquisition as dest under a different collection version, or None.
+
+    LP DAAC reprocesses EMIT from V001 to V002 one acquisition at a time, and
+    the two versions have different file names, so a cache keyed on the file
+    name alone does not recognise a scene it already holds: a re-run after a
+    reprocessing fetches those multi-GB granules a second time. Matching on
+    the acquisition timestamp instead makes the cache see them.
+
+    :param dest: path the download would be written to
+    :return: the newest matching path already present, or None
+    """
+    identity = granule_identity(dest.name)
+    if identity is None:
+        return None
+    product, _version, acq = identity
+    best, best_version = None, None
+    for other in dest.parent.glob(f"EMIT_{product}_*_{acq}*{dest.suffix}"):
+        if other.name == dest.name or not other.is_file():
+            continue
+        try:
+            if other.stat().st_size == 0:
+                continue
+        except OSError:
+            continue
+        found = granule_identity(other.name)
+        if found is None or found[0] != product or found[2] != acq:
+            continue
+        if best_version is None or found[1] > best_version:
+            best, best_version = other, found[1]
+    return best
 
 
 def latest_versions(granules):
@@ -746,12 +878,32 @@ def download_file(url, dest: Path) -> bool:
     Each attempt starts the granule again from the first byte, so the
     partial file is discarded between attempts.
 
+    The cache matches on the acquisition timestamp, not on the file name, so
+    an acquisition already held under another collection version counts as
+    present. Without that, a re-run after an LP DAAC reprocessing fetches
+    those granules again under their new names, which on one Sharjah archive
+    cost 22 GB over a night on an ADSL line.
+
     :param url: granule URL to read
     :param dest: final path to rename the completed download to
     :return: True if dest now holds the granule, False if it does not
     """
     if dest.exists() and dest.stat().st_size > 0 and not gs.overwrite():
         gs.verbose(f"  [skip] {dest.name} (already downloaded)")
+        return True
+
+    held = existing_other_version(dest)
+    if held is not None and not gs.overwrite():
+        # Reported rather than passed over in silence: the archive is left on
+        # an older processing of this scene, which is a choice the operator
+        # may not want. --overwrite fetches the offered version instead.
+        on_disk = granule_identity(held.name)[1]
+        offered = granule_identity(dest.name)[1]
+        gs.warning(
+            f"  [skip] {dest.name}: this acquisition is already held as "
+            f"{held.name} (V{on_disk} on disk, V{offered} offered). Use "
+            f"--overwrite to replace it with V{offered}."
+        )
         return True
 
     tmp = dest.with_suffix(dest.suffix + ".part")
@@ -1094,6 +1246,7 @@ def run_products(searches, bbox, output_dir, options, flags):
     start, end = options["start"], options["end"]
     clouds = int(options["clouds"]) if options["clouds"] else None
     names = granule_names(options)
+    version = options.get("version") or "latest"
     prefix = options["output"]
     strds_name = options.get("strds") or None
 
@@ -1113,8 +1266,11 @@ def run_products(searches, bbox, output_dir, options, flags):
             None if plumes else clouds,
             newest_only=not plumes,
             names=names,
+            version=version,
         )
         gs.message("Found {} {} granule(s).".format(len(granules), short_name))
+        if granules:
+            gs.message(f"  Selected: {describe_versions(granules)}")
         for g in granules:
             urls = (
                 granule_radiance_urls(g) if kind == "radiance" else granule_gas_urls(g)
@@ -1307,9 +1463,17 @@ def main():
     # --- Search CMR --------------------------------------------------------
     gs.message(f"Querying NASA CMR for {short_name} granules ({start} to {end})…")
     granules = fetch_granules(
-        short_name, bbox, start, end, clouds, names=granule_names(options)
+        short_name,
+        bbox,
+        start,
+        end,
+        clouds,
+        names=granule_names(options),
+        version=options.get("version") or "latest",
     )
     gs.message(f"Found {len(granules)} granule(s).")
+    if granules:
+        gs.message(f"  Selected: {describe_versions(granules)}")
     if not granules:
         return 0
 

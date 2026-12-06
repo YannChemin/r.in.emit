@@ -202,9 +202,32 @@ was downloaded twice and both copies got the same map name, so only one
 of them was imported. Plume complexes are not filtered by version, since
 several plumes share one acquisition time.
 
+**version=** chooses which version to fetch. The default `latest` is the
+behaviour just described. `all` keeps every version CMR returns, which is
+how to compare two processings of the same scene. An explicit `001` or
+`002` pins the archive to one processing; if no granule carries it, the
+run says so and names the versions CMR does offer, rather than returning
+an empty result the operator has to diagnose.
+
+The search reports the versions at both stages: `CMR offers:` lists what
+the query returned, and `Selected:` what survived the filter, each as a
+count per version (for example `V001 x 63, V002 x 90`). Comparing the two
+lines shows how far LP DAAC's reprocessing has reached for the area and
+period searched.
+
 The version filter runs before **clouds=**: the versions of one
 acquisition report different cloud cover (0 % for V002 and 15 % for V001
 on 2023-04-03 over Ninove, Belgium), and the newest is the reference.
+
+Because the two versions have different file names, the download cache
+matches on the **acquisition timestamp**, not on the file name. LP DAAC
+reprocesses one acquisition at a time, so a re-run after a reprocessing
+offers V002 names for scenes already held as V001; a cache keyed on the
+file name does not recognise them and fetches the whole granule again. On
+one Sharjah L1B archive that cost 22 GB over a night on an ADSL line. When
+a scene is already held under another version the run reports it as a
+`[skip]` warning naming both versions, since the archive is then left on
+the older processing; `--overwrite` replaces it with the offered one.
 
 ### Cloud filtering
 

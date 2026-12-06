@@ -362,3 +362,121 @@ def test_an_existing_file_is_never_fetched(emit, tmp_path, monkeypatch):
     dest.write_bytes(b"already here")
     assert emit.download_file("http://x/g.nc", dest) is True
     assert opener.calls == []
+
+
+# --- Collection version selection and the acquisition-keyed cache ----------
+
+
+def test_granule_version_reads_the_title_field(emit):
+    assert emit.granule_version(V1_0403) == "001"
+    assert emit.granule_version(V2_0403) == "002"
+
+
+def test_version_counts_and_description(emit):
+    granules = [V1_0403, V2_0403, V1_0617]
+    assert emit.version_counts(granules) == {"001": 2, "002": 1}
+    assert emit.describe_versions(granules) == "V001 x 2, V002 x 1"
+
+
+def test_select_latest_keeps_one_granule_per_acquisition(emit):
+    kept = emit.select_versions([V1_0403, V2_0403, V1_0617, V2_0617], "latest")
+    assert [g["title"] for g in kept] == [
+        "EMIT_L2A_RFL_002_20230403T143443",
+        "EMIT_L2A_RFL_002_20230617T110003",
+    ]
+
+
+def test_select_all_keeps_every_version(emit):
+    kept = emit.select_versions([V1_0403, V2_0403, V1_0617, V2_0617], "all")
+    assert len(kept) == 4
+
+
+def test_select_an_explicit_version_keeps_only_that_one(emit):
+    kept = emit.select_versions([V1_0403, V2_0403, V1_0617, V2_0617], "001")
+    assert [emit.granule_version(g) for g in kept] == ["001", "001"]
+
+
+def test_select_an_absent_version_returns_nothing(emit):
+    assert emit.select_versions([V2_0403, V2_0617], "001") == []
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        # The two file-name shapes the archive mixes.
+        ("EMIT_L1B_RAD_002_20250601T064340.nc", ("L1B_RAD", "002", "20250601T064340")),
+        (
+            "EMIT_L1B_RAD_001_20250601T064340_2515205_009.nc",
+            ("L1B_RAD", "001", "20250601T064340"),
+        ),
+        # OBS must not be confused with the RAD file of the same overpass.
+        ("EMIT_L1B_OBS_002_20250601T064340.nc", ("L1B_OBS", "002", "20250601T064340")),
+        (
+            "EMIT_L2B_CH4ENH_002_20240101T101010_2400101_001.tif",
+            ("L2B_CH4ENH", "002", "20240101T101010"),
+        ),
+    ],
+)
+def test_granule_identity_parses_both_name_shapes(emit, name, expected):
+    assert emit.granule_identity(name) == expected
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "not_an_emit_file.nc",
+        "EMIT_L1B_RAD_002.nc",  # no acquisition timestamp
+        "EMIT_L1B_RAD_2_20250601T064340.nc",  # version not three digits
+    ],
+)
+def test_granule_identity_rejects_other_names(emit, name):
+    assert emit.granule_identity(name) is None
+
+
+def test_other_version_of_the_same_acquisition_is_found(emit, tmp_path):
+    held = tmp_path / "EMIT_L1B_RAD_001_20250601T064340_2515205_009.nc"
+    held.write_bytes(b"x")
+    wanted = tmp_path / "EMIT_L1B_RAD_002_20250601T064340.nc"
+    assert emit.existing_other_version(wanted) == held
+
+
+def test_a_different_product_of_the_same_overpass_is_not_a_match(emit, tmp_path):
+    # The OBS file shares the acquisition but is not the RAD granule.
+    (tmp_path / "EMIT_L1B_OBS_001_20250601T064340_2515205_009.nc").write_bytes(b"x")
+    wanted = tmp_path / "EMIT_L1B_RAD_002_20250601T064340.nc"
+    assert emit.existing_other_version(wanted) is None
+
+
+def test_a_different_acquisition_is_not_a_match(emit, tmp_path):
+    (tmp_path / "EMIT_L1B_RAD_001_20250605T050701_2515604_006.nc").write_bytes(b"x")
+    wanted = tmp_path / "EMIT_L1B_RAD_002_20250601T064340.nc"
+    assert emit.existing_other_version(wanted) is None
+
+
+def test_an_empty_file_does_not_count_as_held(emit, tmp_path):
+    (tmp_path / "EMIT_L1B_RAD_001_20250601T064340_2515205_009.nc").write_bytes(b"")
+    wanted = tmp_path / "EMIT_L1B_RAD_002_20250601T064340.nc"
+    assert emit.existing_other_version(wanted) is None
+
+
+def test_the_newest_held_version_is_the_one_reported(emit, tmp_path):
+    (tmp_path / "EMIT_L1B_RAD_001_20250601T064340_2515205_009.nc").write_bytes(b"x")
+    newer = tmp_path / "EMIT_L1B_RAD_002_20250601T064340.nc"
+    newer.write_bytes(b"x")
+    wanted = tmp_path / "EMIT_L1B_RAD_003_20250601T064340.nc"
+    assert emit.existing_other_version(wanted) == newer
+
+
+def test_an_acquisition_held_as_another_version_is_never_fetched(
+    emit, tmp_path, monkeypatch, no_sleep
+):
+    # This is the 22 GB regression: the V001 file is on disk, CMR offers the
+    # V002 name, and the old filename-keyed cache refetched the whole granule.
+    (tmp_path / "EMIT_L1B_RAD_001_20250601T064340_2515205_009.nc").write_bytes(b"x" * 9)
+    opener = fake_urlopen([FakeResponse(b"should never be read")])
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+
+    dest = tmp_path / "EMIT_L1B_RAD_002_20250601T064340.nc"
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert opener.calls == []
+    assert not dest.exists()
