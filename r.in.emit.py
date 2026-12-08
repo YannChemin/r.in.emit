@@ -540,6 +540,16 @@ def granule_datetime(entry) -> datetime:
 L2A_ASSET_MARKERS = {"mask": "_MASK_", "uncert": "_RFLUNCERT_"}
 
 
+def l2a_asset_kind(fname) -> str:
+    """Which L2A asset a file name belongs to.
+
+    :param fname: an L2A NetCDF file name.
+    :return: "mask", "uncert", or "rfl" for anything carrying neither
+        companion marker, the reflectance having no marker of its own.
+    """
+    return next((k for k, mark in L2A_ASSET_MARKERS.items() if mark in fname), "rfl")
+
+
 def granule_l2a_urls(entry, assets=("rfl",)) -> list[str]:
     """Direct-access HTTPS URLs of the requested files of an L2A granule.
 
@@ -562,10 +572,7 @@ def granule_l2a_urls(entry, assets=("rfl",)) -> list[str]:
         if LPDAAC_HOST not in href or not href.endswith(".nc"):
             continue
         fname = href.split("/")[-1]
-        kind = next(
-            (k for k, mark in L2A_ASSET_MARKERS.items() if mark in fname), "rfl"
-        )
-        if kind in wanted:
+        if l2a_asset_kind(fname) in wanted:
             urls.append(href)
     return urls
 
@@ -1662,6 +1669,11 @@ def main():
     #  rather than being silently handed to i.hyper.import.
     targets = []  # (map_name, url, acq_time, granule, importable)
     no_asset = 0
+    #  Per requested asset, how many granules actually publish it. A total of
+    #  zero is what silently turned "assets=rfl,mask" into "assets=rfl" and
+    #  cost a 26 GB reflectance series its per-pixel screening, so it is
+    #  counted rather than inferred from the file total.
+    per_asset = {a: 0 for a in assets}
     for g in granules:
         urls = granule_l2a_urls(g, assets)
         if not urls:
@@ -1675,7 +1687,10 @@ def main():
         map_name = f"{output_prefix}_{acq_time.strftime('%Y%m%dT%H%M%S')}"
         for url in urls:
             fname = url.split("/")[-1]
-            importable = not any(m in fname for m in L2A_ASSET_MARKERS.values())
+            kind = l2a_asset_kind(fname)
+            if kind in per_asset:
+                per_asset[kind] += 1
+            importable = kind == "rfl"
             targets.append((map_name, url, acq_time, g, importable))
 
     #  A granule that publishes none of the requested files used to be skipped
@@ -1696,6 +1711,37 @@ def main():
                 " with short_name=EMITL2AMASK assets=mask."
             )
         gs.warning("\n".join(detail))
+
+    #  An asset no granule publishes is the dangerous case, because every
+    #  granule still publishes the reflectance and so nothing above fires:
+    #  the run reports "77 of 77" and the asset is simply absent. Name it.
+    missing = [a for a in assets if per_asset.get(a, 0) == 0]
+    if missing and targets:
+        detail = [
+            "No granule publishes: %s." % ", ".join(missing),
+            "%d file(s) will be fetched, none of them %s."
+            % (len(targets), "/".join(missing)),
+        ]
+        if "mask" in missing and short_name.upper().startswith("EMITL2ARFL"):
+            detail.append(
+                "EMIT bundles the mask with the reflectance in V001 only."
+                " From V002 the masks are a separate collection: query them"
+                " with short_name=EMITL2AMASK assets=mask."
+            )
+        gs.warning("\n".join(detail))
+
+    #  An asset only some granules publish is worth a line too: a mixed-version
+    #  date range gives a partial mask series, which is not what was asked for.
+    partial = [
+        (a, per_asset[a])
+        for a in assets
+        if 0 < per_asset.get(a, 0) < len(granules) - no_asset
+    ]
+    for asset, got in partial:
+        gs.warning(
+            "Only %d of %d granule(s) publish '%s'."
+            % (got, len(granules) - no_asset, asset)
+        )
 
     if list_only:
         gs.message("Available granules:")

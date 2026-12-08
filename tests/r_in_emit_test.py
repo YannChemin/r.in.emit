@@ -216,8 +216,15 @@ class FakeResponse:
     the whole object's length.
     """
 
-    def __init__(self, body: bytes, declared=None, content_range=None,
-                 etag=None, last_modified=None, status=None):
+    def __init__(
+        self,
+        body: bytes,
+        declared=None,
+        content_range=None,
+        etag=None,
+        last_modified=None,
+        status=None,
+    ):
         self._body = body
         self._pos = 0
         length = len(body) if declared is None else declared
@@ -637,9 +644,7 @@ def test_a_permanent_failure_discards_the_partial(
     assert not list(tmp_path.glob("*.part*"))
 
 
-def test_a_partial_is_resumed_in_a_later_run_of_the_module(
-    emit, tmp_path, monkeypatch
-):
+def test_a_partial_is_resumed_in_a_later_run_of_the_module(emit, tmp_path, monkeypatch):
     # No failure in this run at all: the partial and its sidecar are simply
     # found on disk, as they would be the morning after a sweep was stopped.
     dest = tmp_path / "g.nc"
@@ -657,3 +662,64 @@ def test_content_range_gives_the_whole_objects_length(emit):
     assert emit.content_range_total({"Content-Range": "bytes 5-11/12"}) == 12
     assert emit.content_range_total({"Content-Range": "bytes */12"}) == 0
     assert emit.content_range_total({}) == 0
+
+
+# --- Which L2A assets a granule actually publishes ---------------------
+# EMIT bundled the mask with the reflectance in V001 only. From V002 the mask
+# is its own collection, so asking EMITL2ARFL for assets=rfl,mask yields
+# reflectance alone -- which is how a 26 GB series was fetched with no
+# per-pixel screening on 7 December 2026, reporting success throughout.
+
+
+def l2a_entry(*fnames):
+    """A CMR entry publishing exactly these L2A file names."""
+    host = "https://lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMITL2ARFL"
+    return {
+        "title": "entry",
+        "time_start": "2023-06-17T11:00:03.000Z",
+        "cloud_cover": "0",
+        "links": [
+            {"rel": "http://esipfed.org/ns/fedsearch/1.1/data#", "href": f"{host}/{n}"}
+            for n in fnames
+        ],
+    }
+
+
+RFL_V2 = "EMIT_L2A_RFL_002_20230617T110003.nc"
+MASK_V1 = "EMIT_L2A_MASK_001_20230617T110003_2316807_005.nc"
+UNCERT_V2 = "EMIT_L2A_RFLUNCERT_002_20230617T110003.nc"
+
+
+@pytest.mark.parametrize(
+    "fname,kind",
+    [
+        (RFL_V2, "rfl"),
+        (MASK_V1, "mask"),
+        (UNCERT_V2, "uncert"),
+    ],
+)
+def test_asset_kind_reads_the_marker_in_the_file_name(emit, fname, kind):
+    assert emit.l2a_asset_kind(fname) == kind
+
+
+def test_a_v002_reflectance_granule_publishes_no_mask(emit):
+    entry = l2a_entry(RFL_V2, UNCERT_V2)
+    urls = emit.granule_l2a_urls(entry, ("rfl", "mask"))
+    assert [u.split("/")[-1] for u in urls] == [RFL_V2]
+
+
+def test_a_v001_granule_publishes_the_mask_alongside(emit):
+    entry = l2a_entry(RFL_V2, MASK_V1, UNCERT_V2)
+    urls = emit.granule_l2a_urls(entry, ("rfl", "mask"))
+    assert [u.split("/")[-1] for u in urls] == [RFL_V2, MASK_V1]
+
+
+def test_asking_for_the_mask_alone_yields_only_the_mask(emit):
+    entry = l2a_entry(RFL_V2, MASK_V1, UNCERT_V2)
+    urls = emit.granule_l2a_urls(entry, ("mask",))
+    assert [u.split("/")[-1] for u in urls] == [MASK_V1]
+
+
+def test_a_granule_publishing_nothing_requested_yields_nothing(emit):
+    entry = l2a_entry(RFL_V2, UNCERT_V2)
+    assert emit.granule_l2a_urls(entry, ("mask",)) == []

@@ -132,11 +132,33 @@ starts.
 
 ### Which files of a granule are downloaded: **assets=**
 
-An EMIT L2A granule is one catalogue entry carrying three NetCDF files: the
-reflectance, the reflectance uncertainty (`_RFLUNCERT_`) and the quality mask
-(`_MASK_`). **assets=** selects which of them to download, as a
-comma-separated list of `rfl`, `mask` and `uncert`. The default is `rfl`
-alone, which is what an import needs.
+An EMIT L2A granule of collection version V001 is one catalogue entry
+carrying three NetCDF files: the reflectance, the reflectance uncertainty
+(`_RFLUNCERT_`) and the quality mask (`_MASK_`). **assets=** selects which of
+them to download, as a comma-separated list of `rfl`, `mask` and `uncert`. The
+default is `rfl` alone, which is what an import needs.
+
+**From V002 the mask is no longer in that entry.** It became its own
+collection, `EMITL2AMASK`, so `assets=rfl,mask` against `EMITL2ARFL` returns
+the reflectance alone for every V002 and V003 granule. Ask for the masks
+separately:
+
+```sh
+r.in.emit short_name=EMITL2AMASK assets=mask start=2022-08-01 end=2026-12-07 \
+    output=emit_mask
+```
+
+A mask set meant to screen a reflectance series has to be pinned to that
+series by acquisition, with **granules=**, rather than re-selected by
+**clouds=**. The two collections carry their own scene cloud-cover metadata,
+so the same `clouds=10` over the same area and dates selected 92 masks against
+77 reflectances, agreeing on only 72 of them.
+
+The module says so rather than leaving it to be noticed: a requested asset
+that no granule publishes is reported as `No granule publishes: mask.`, and one
+only some granules publish as `Only 8 of 12 granule(s) publish 'mask'.` Both
+are warnings on a run that otherwise reports success, because every granule
+still publishes the reflectance.
 
 **assets=mask** is the useful non-default case. The mask is about 47 MB
 against the reflectance's 1.7 GB, so screening a whole archive for a condition
