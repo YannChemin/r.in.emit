@@ -784,6 +784,29 @@ RETRY_ATTEMPTS = 5
 RETRY_BASE_S = 5.0
 RETRY_CAP_S = 300.0
 
+#  Within-file byte progress is written at this step, in percent. G_percent()
+#  writes whether or not anything is watching, so one detached archive sweep
+#  put 12,802 lines and 266 kB of ticks into its log. The step is coarsened
+#  rather than silenced off a terminal, because an unattended run is exactly
+#  when the MetaMonitor bar is the only view of progress there is
+#  (https://github.com/YannChemin/MetaMonitor); it still advances ten times
+#  per granule instead of fifty.
+BYTE_PERCENT_STEP = 2 if sys.stderr.isatty() else 10
+
+#  A partial download is resumed with a Range request. The granule's
+#  validator -- its ETag, or its Last-Modified date if it has no ETag -- is
+#  kept beside the partial file so that a resume can be attempted in a LATER
+#  run of this module and not only in a later attempt of the same one. Without
+#  the validator a resume is refused outright and the partial is discarded,
+#  because appending the tail of one file to the head of another produces a
+#  granule that is the right length, passes every check here, and is corrupt.
+#  If-Range makes the server enforce that: it sends the range only if the
+#  object still matches, and the whole file otherwise.
+#  416 means the partial is already as long as, or longer than, the object:
+#  a truncated object on the server, or a partial from a different granule.
+#  Discard and fetch from the first byte rather than treat it as transient.
+HTTP_RANGE_NOT_SATISFIABLE = 416
+
 
 def retry_after_seconds(exc) -> float | None:
     """Reads the Retry-After header of a failed response.
@@ -830,32 +853,159 @@ def backoff_delay(attempt: int, retry_after: float | None = None) -> float:
     return min(nominal * (0.5 + random.random()), RETRY_CAP_S)
 
 
+def part_meta_path(tmp: Path) -> Path:
+    """Where the validator of a partial download is remembered."""
+    return tmp.with_name(tmp.name + ".meta")
+
+
+def read_part_meta(tmp: Path) -> dict:
+    """The remembered validator of a partial download, or {} if there is none.
+
+    An unreadable or malformed sidecar is treated as absent rather than
+    raising: the cost is re-fetching one granule from the first byte, and the
+    alternative is a module that cannot run because a stray file is corrupt.
+    """
+    meta = part_meta_path(tmp)
+    try:
+        data = json.loads(meta.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_part_meta(tmp: Path, validator: str, total: int) -> None:
+    """Remembers what the partial file is a part of."""
+    try:
+        part_meta_path(tmp).write_text(
+            json.dumps({"validator": validator, "total": total}),
+            encoding="utf-8",
+        )
+    except OSError:
+        #  Losing the sidecar costs a restart, not correctness: without it the
+        #  next attempt refuses to resume.
+        pass
+
+
+def discard_partial(tmp: Path) -> None:
+    """Removes a partial download and its sidecar, if either is there."""
+    for path in (tmp, part_meta_path(tmp)):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            gs.warning(f"could not remove {path.name}: {e}")
+
+
+def resume_point(tmp: Path) -> tuple:
+    """How far a partial download got, and what it is a part of.
+
+    :param tmp: the partial file
+    :return: (bytes already held, validator to send as If-Range), or (0, "")
+        when there is nothing safe to resume from
+    """
+    if not tmp.exists():
+        return 0, ""
+    have = tmp.stat().st_size
+    if have <= 0:
+        return 0, ""
+    validator = str(read_part_meta(tmp).get("validator") or "")
+    if not validator:
+        #  Nothing to prove the bytes belong to this object. Resuming anyway
+        #  is how a corrupt granule of exactly the right length gets made.
+        gs.verbose(
+            f"  [part] {tmp.name}: {have} byte(s) held but no validator; "
+            "fetching from the first byte"
+        )
+        discard_partial(tmp)
+        return 0, ""
+    return have, validator
+
+
+def content_range_total(headers) -> int:
+    """The object's full length, from a Content-Range header.
+
+    :param headers: the response headers
+    :return: the total length, or 0 if the header is absent or unparsable
+    """
+    raw = (headers.get("Content-Range") or "").strip()
+    m = re.match(r"bytes\s+\d+-\d+/(\d+)$", raw)
+    return int(m.group(1)) if m else 0
+
+
 def fetch_once(url, tmp: Path) -> None:
-    """Makes one download attempt, writing to a partial file.
+    """Makes one download attempt, continuing a partial file if there is one.
 
     Any failure is raised rather than reported, so that the caller decides
     whether it is worth another attempt. A response that stops short of its
-    declared Content-Length raises too: a short read that went unnoticed
-    would be renamed into place and read later as a valid but incomplete
-    granule. Progress is reported through gs.percent(), which the
-    MetaMonitor GRASS shim forwards to the user's progress monitor
+    declared length raises too: a short read that went unnoticed would be
+    renamed into place and read later as a valid but incomplete granule.
+    Progress is reported through gs.percent(), which the MetaMonitor GRASS
+    shim forwards to the user's progress monitor
     (https://github.com/YannChemin/MetaMonitor).
+
+    Bytes already held are asked for with a Range request, so a granule that
+    failed at nine tenths costs the last tenth and not the whole file again.
+    An EMIT granule is hundreds of megabytes to a few gigabytes, and on a slow
+    line restarting one is the difference between a sweep that finishes
+    overnight and one that never does.
+
+    The resume is only attempted when the partial file's validator is known
+    (see :func:`resume_point`), and it is sent as If-Range, so the SERVER
+    decides whether the bytes still belong together. A server that has no
+    range support, or whose copy has changed, answers 200 with the whole
+    object; that is handled by truncating and starting again rather than by
+    appending, which would splice two different files into one of exactly the
+    right length.
 
     :param url: granule URL to read
     :param tmp: partial file to write the bytes to
     """
-    with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as out:
-        declared = r.headers.get("Content-Length") or ""
-        total = int(declared) if declared.strip().isdigit() else 0
-        got = 0
-        while True:
-            chunk = r.read(1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            got += len(chunk)
-            if total:
-                gs.percent(got, total, 2)
+    have, validator = resume_point(tmp)
+    headers = {}
+    if have:
+        headers["Range"] = f"bytes={have}-"
+        headers["If-Range"] = validator
+    request = urllib.request.Request(url, headers=headers)
+
+    with urllib.request.urlopen(request, timeout=120) as r:
+        #  A 206 carries Content-Range; some stand-ins and proxies omit the
+        #  status but still send the header, so either is taken as proof the
+        #  range was honoured, and neither is assumed.
+        status = getattr(r, "status", None) or getattr(r, "code", None)
+        ranged = status == 206 or bool(content_range_total(r.headers))
+        if have and not ranged:
+            gs.verbose(
+                f"  [part] {tmp.name}: the server sent the whole object "
+                "rather than the requested range; starting again"
+            )
+            have = 0
+        declared = (r.headers.get("Content-Length") or "").strip()
+        if ranged:
+            #  Content-Length is the length of the RANGE, so the object's own
+            #  length comes from Content-Range.
+            total = content_range_total(r.headers) or (
+                have + int(declared) if declared.isdigit() else 0
+            )
+        else:
+            total = int(declared) if declared.isdigit() else 0
+
+        now = r.headers.get("ETag") or r.headers.get("Last-Modified") or ""
+        if total and now:
+            #  Written before a single byte, so that a failure one chunk in
+            #  still leaves a resumable partial behind.
+            write_part_meta(tmp, now, total)
+
+        got = have
+        with open(tmp, "ab" if have else "wb") as out:
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                got += len(chunk)
+                if total:
+                    gs.percent(got, total, BYTE_PERCENT_STEP)
         if total and got != total:
             raise OSError(f"truncated: {got} of {total} bytes received")
     if total:
@@ -875,8 +1025,11 @@ def download_file(url, dest: Path) -> bool:
     the counts were compared. A permanent failure is still reported at
     once, because no number of attempts will change the answer.
 
-    Each attempt starts the granule again from the first byte, so the
-    partial file is discarded between attempts.
+    Each attempt CONTINUES the partial file rather than starting the granule
+    again, and the partial survives a run that gives up, so re-running the
+    module tomorrow resumes rather than refetches. Only a permanent failure
+    or a server that restarts the transfer discards it. The partial is never
+    renamed into place, so a half-granule cannot be read as a whole one.
 
     The cache matches on the acquisition timestamp, not on the file name, so
     an acquisition already held under another collection version counts as
@@ -919,9 +1072,23 @@ def download_file(url, dest: Path) -> bool:
             fetch_once(url, tmp)
         except urllib.error.HTTPError as e:
             reason = f"HTTP {e.code}"
-            transient = e.code in RETRY_HTTP
-            if transient:
-                wait = backoff_delay(attempt, retry_after_seconds(e))
+            if e.code == HTTP_RANGE_NOT_SATISFIABLE:
+                #  The bytes held are as long as the object, or longer. Either
+                #  way they are not a prefix of it, so there is nothing to
+                #  resume from; fetching from the first byte is worth one
+                #  attempt and is not a server fault.
+                gs.verbose(
+                    f"  [part] {dest.name}: held bytes do not fit the object; "
+                    "fetching from the first byte"
+                )
+                discard_partial(tmp)
+                reason = "HTTP 416 (partial discarded)"
+                transient = True
+                wait = 0.0
+            else:
+                transient = e.code in RETRY_HTTP
+                if transient:
+                    wait = backoff_delay(attempt, retry_after_seconds(e))
         except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
             reason = str(e) or type(e).__name__
             # A full disk is an OSError like any other here, but no amount
@@ -936,20 +1103,32 @@ def download_file(url, dest: Path) -> bool:
             reason = f"{type(e).__name__}: {e}"
             transient = False
         else:
+            part_meta_path(tmp).unlink(missing_ok=True)
             tmp.rename(dest)
             gs.verbose(f"  [fetch] {dest.name}: {dest.stat().st_size / 1e6:.1f} MB")
             return True
 
-        if tmp.exists():
-            tmp.unlink()
         if not transient:
+            discard_partial(tmp)
             gs.warning(f"  [fail] {dest.name}: {reason} (not retried)")
             return False
         if attempt == RETRY_ATTEMPTS:
-            gs.warning(
-                f"  [fail] {dest.name}: {reason}; gave up after "
-                f"{RETRY_ATTEMPTS} attempts"
-            )
+            held = tmp.stat().st_size if tmp.exists() else 0
+            if held:
+                #  Kept deliberately. Re-running the module continues from
+                #  here, which is the whole point of the Range support: on an
+                #  ADSL line a 2 GB granule that dies at nine tenths used to
+                #  cost 2 GB again on the next run, five times over.
+                gs.warning(
+                    f"  [fail] {dest.name}: {reason}; gave up after "
+                    f"{RETRY_ATTEMPTS} attempts, keeping {held / 1e6:.1f} MB "
+                    "to resume from on the next run"
+                )
+            else:
+                gs.warning(
+                    f"  [fail] {dest.name}: {reason}; gave up after "
+                    f"{RETRY_ATTEMPTS} attempts"
+                )
             return False
         gs.warning(f"  [retry] {dest.name}: {reason}; next attempt in {wait:.0f} s")
         time.sleep(wait)

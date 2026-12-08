@@ -209,13 +209,28 @@ def test_new_projected_project_region(emit, tmp_path):
 
 
 class FakeResponse:
-    """Minimal stand-in for the object urlopen returns."""
+    """Minimal stand-in for the object urlopen returns.
 
-    def __init__(self, body: bytes, declared=None):
+    With content_range= it answers as a server honouring a Range request
+    does: status 206, Content-Length of the RANGE, and Content-Range giving
+    the whole object's length.
+    """
+
+    def __init__(self, body: bytes, declared=None, content_range=None,
+                 etag=None, last_modified=None, status=None):
         self._body = body
         self._pos = 0
         length = len(body) if declared is None else declared
         self.headers = {"Content-Length": str(length)}
+        if content_range is not None:
+            self.headers["Content-Range"] = content_range
+            self.status = 206
+        if status is not None:
+            self.status = status
+        if etag is not None:
+            self.headers["ETag"] = etag
+        if last_modified is not None:
+            self.headers["Last-Modified"] = last_modified
 
     def read(self, n):
         chunk = self._body[self._pos : self._pos + n]
@@ -243,6 +258,13 @@ def fake_urlopen(outcomes):
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
+
+    def headers_of(i):
+        """The headers of the i-th call, whatever urlopen was handed."""
+        req = calls[i]
+        return {k.lower(): v for k, v in getattr(req, "headers", {}).items()}
+
+    opener.headers_of = headers_of
 
     opener.calls = calls
     return opener
@@ -480,3 +502,158 @@ def test_an_acquisition_held_as_another_version_is_never_fetched(
     assert emit.download_file("http://x/g.nc", dest) is True
     assert opener.calls == []
     assert not dest.exists()
+
+
+# ---------------------------------------------------------------------------
+# Range resume. A granule is hundreds of megabytes to a few gigabytes, so an
+# attempt that starts again from the first byte can cost more than the line
+# delivers in a night.
+# ---------------------------------------------------------------------------
+
+
+def test_a_failed_attempt_is_resumed_rather_than_restarted(
+    emit, tmp_path, no_sleep, monkeypatch
+):
+    # 12 bytes declared, 5 delivered, then the rest offered as a range.
+    opener = fake_urlopen(
+        [
+            FakeResponse(b"hello", declared=12, etag='"v1"'),
+            FakeResponse(b" world!", content_range="bytes 5-11/12", etag='"v1"'),
+        ]
+    )
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert dest.read_bytes() == b"hello world!"
+    # The second attempt asked for the tail only, and proved what it was a
+    # part of.
+    second = opener.headers_of(1)
+    assert second["range"] == "bytes=5-"
+    assert second["if-range"] == '"v1"'
+    assert not list(tmp_path.glob("*.part*"))
+
+
+def test_the_first_attempt_asks_for_no_range(emit, tmp_path, monkeypatch):
+    opener = fake_urlopen([FakeResponse(b"payload")])
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    assert emit.download_file("http://x/g.nc", tmp_path / "g.nc") is True
+    assert "range" not in opener.headers_of(0)
+
+
+def test_a_partial_without_a_validator_is_never_resumed(
+    emit, tmp_path, no_sleep, monkeypatch
+):
+    # THE failure this guards against: appending the tail of one object to
+    # the head of another gives a file of exactly the right length that
+    # passes every other check in this module and is corrupt. With no
+    # validator remembered, the partial is discarded instead.
+    opener = fake_urlopen(
+        [FakeResponse(b"head", declared=99), FakeResponse(b"whole object")]
+    )
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert dest.read_bytes() == b"whole object"
+    assert "range" not in opener.headers_of(1)
+
+
+def test_a_server_ignoring_the_range_restarts_rather_than_appends(
+    emit, tmp_path, no_sleep, monkeypatch
+):
+    # The server answers 200 with the whole object although a range was
+    # asked for. Appending would duplicate the head.
+    opener = fake_urlopen(
+        [
+            FakeResponse(b"abc", declared=9, etag='"v1"'),
+            FakeResponse(b"abcdefghi"),
+        ]
+    )
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert dest.read_bytes() == b"abcdefghi"
+
+
+def test_last_modified_serves_as_the_validator_when_there_is_no_etag(
+    emit, tmp_path, no_sleep, monkeypatch
+):
+    stamp = "Wed, 03 Dec 2026 10:00:00 GMT"
+    opener = fake_urlopen(
+        [
+            FakeResponse(b"ab", declared=5, last_modified=stamp),
+            FakeResponse(b"cde", content_range="bytes 2-4/5"),
+        ]
+    )
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert dest.read_bytes() == b"abcde"
+    assert opener.headers_of(1)["if-range"] == stamp
+
+
+def test_a_range_that_does_not_fit_discards_the_partial_and_refetches(
+    emit, tmp_path, no_sleep, monkeypatch
+):
+    opener = fake_urlopen(
+        [
+            FakeResponse(b"toolong", declared=99, etag='"v1"'),
+            http_error(416),
+            FakeResponse(b"short"),
+        ]
+    )
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert dest.read_bytes() == b"short"
+    assert "range" not in opener.headers_of(2)
+
+
+def test_giving_up_keeps_the_partial_for_the_next_run(
+    emit, tmp_path, no_sleep, monkeypatch
+):
+    # Keeping it is the point: the next run of the module continues from
+    # here instead of fetching the whole granule again.
+    outcomes = [FakeResponse(b"head", declared=99, etag='"v1"')]
+    outcomes += [http_error(502)] * (emit.RETRY_ATTEMPTS - 1)
+    opener = fake_urlopen(outcomes)
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is False
+    assert not dest.exists()
+    part = dest.with_suffix(dest.suffix + ".part")
+    assert part.read_bytes() == b"head"
+    assert emit.read_part_meta(part)["validator"] == '"v1"'
+
+
+def test_a_permanent_failure_discards_the_partial(
+    emit, tmp_path, no_sleep, monkeypatch
+):
+    opener = fake_urlopen(
+        [FakeResponse(b"head", declared=99, etag='"v1"'), http_error(404)]
+    )
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    dest = tmp_path / "g.nc"
+    assert emit.download_file("http://x/g.nc", dest) is False
+    assert not list(tmp_path.glob("*.part*"))
+
+
+def test_a_partial_is_resumed_in_a_later_run_of_the_module(
+    emit, tmp_path, monkeypatch
+):
+    # No failure in this run at all: the partial and its sidecar are simply
+    # found on disk, as they would be the morning after a sweep was stopped.
+    dest = tmp_path / "g.nc"
+    part = dest.with_suffix(dest.suffix + ".part")
+    part.write_bytes(b"hello")
+    emit.write_part_meta(part, '"v1"', 12)
+    opener = fake_urlopen([FakeResponse(b" world!", content_range="bytes 5-11/12")])
+    monkeypatch.setattr(emit.urllib.request, "urlopen", opener)
+    assert emit.download_file("http://x/g.nc", dest) is True
+    assert dest.read_bytes() == b"hello world!"
+    assert opener.headers_of(0)["range"] == "bytes=5-"
+
+
+def test_content_range_gives_the_whole_objects_length(emit):
+    assert emit.content_range_total({"Content-Range": "bytes 5-11/12"}) == 12
+    assert emit.content_range_total({"Content-Range": "bytes */12"}) == 0
+    assert emit.content_range_total({}) == 0

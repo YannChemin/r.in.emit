@@ -189,6 +189,24 @@ fails after the last attempt is reported as `[fail]` and the run continues
 to the next granule, so a later run with the same arguments picks up only
 what is missing.
 
+Each attempt **resumes** the partial file rather than fetching the granule
+again. The bytes already on disk are asked for with a `Range` request, so a
+granule that failed at nine tenths costs the last tenth; on a slow line this
+is the difference between an archive sweep that finishes overnight and one
+that never does. The partial survives a run that gives up, together with a
+small `.part.meta` file recording the granule's `ETag` (or `Last-Modified`),
+so re-running the module the next day continues where it stopped.
+
+The resume is only attempted when that validator is known, and it is sent as
+`If-Range`, leaving the server to decide whether the bytes still belong
+together. A server with no range support, or whose copy has changed since,
+answers with the whole object and the partial is started again instead of
+appended to -- appending would splice two different files into one of exactly
+the right length, which every other check here would pass. A partial with no
+validator recorded is discarded for the same reason. `HTTP 416` means the
+bytes held do not fit the object at all, so they are discarded and the
+granule is fetched from its first byte.
+
 ### Collection versions
 
 EMIT L1B radiance and L2A reflectance are being reprocessed from
